@@ -1,0 +1,53 @@
+# ── Build artifacts (compiler / linker output) ──
+*.exe
+*.dcu
+*.o
+*.obj
+*.map
+*.drc
+*.dres
+*.rsm
+*.otares
+*.stat
+
+# Compiled resource: {$R *.res} regenerates CMDPlus.res from the .dproj version
+# info on every build. It's left tracked here so the app icon/version survive a
+# clean checkout; uncomment the next line if you'd rather not commit it.
+# *.res
+
+# ── Delphi IDE state & per-user files (machine-specific, auto-regenerated) ──
+*.local
+*.dproj.local
+*.identcache
+*.dsk
+*.~dsk
+*.tvsconfig
+*.skincfg
+
+# ── IDE editor backup / recovery history ──
+__history/
+__recovery/
+*.~*
+
+# ── Build output / deploy directories ──
+Win32/
+Win64/
+Debug/
+Release/
+__astcache/
+*.deployproj
+
+# ── Claude Code local settings (per-user) ──
+.claude/settings.local.json
+
+# ── OS cruft ──
+Thumbs.db
+Desktop.ini
+
+# ── Project extras that aren't part of the build ──
+# Microsoft C# reference source kept while developing (not compiled here) and
+# throwaway dev screenshots. Delete the matching lines to commit them instead.
+console_ref.cs
+ConsoleControl.cs
+helper.png
+mt_tab1.png

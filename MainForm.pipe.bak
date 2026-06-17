@@ -1,0 +1,865 @@
+unit MainForm;
+
+interface
+
+uses
+  Winapi.Windows, Winapi.Messages, System.SysUtils, System.Classes, System.Types,
+  System.Math,   Vcl.Controls, Vcl.Forms, Vcl.StdCtrls, Vcl.ComCtrls, Vcl.ExtCtrls,
+  Vcl.Menus, Vcl.Dialogs, Vcl.Graphics, Winapi.ShellAPI;
+
+const
+  // Posted from OnShow so the initial SetFocus runs after the window actually
+  // has WS_VISIBLE (it does not yet during OnShow), avoiding EInvalidOperation.
+  WM_FOCUSINPUT = WM_USER + 1;
+
+type
+  TCmdTab = class;
+
+  // TEdit that asks Windows to deliver Tab as a normal key (DLGC_WANTTAB) so the
+  // completion logic in InputKeyDown runs on Tab. Without this, VCL uses Tab for
+  // focus navigation and the edit's OnKeyDown never fires for it, so Tab would
+  // move focus to the next control instead of accepting a completion.
+  TInputEdit = class(TEdit)
+  protected
+    procedure WMGetDlgCode(var Msg: TWMGetDlgCode); message WM_GETDLGCODE;
+  end;
+
+  TPipeReaderThread = class(TThread)
+  private
+    FTab: TCmdTab;
+    FText: string;
+    procedure DeliverText;
+  protected
+    procedure Execute; override;
+  public
+    constructor Create(ATab: TCmdTab);
+  end;
+
+  TCmdTab = class
+  public
+    Page: TTabSheet;
+    Output: TMemo;
+    Input: TEdit;
+    ProcessInfo: TProcessInformation;
+    StdInWrite: THandle;
+    StdOutRead: THandle;
+    Reader: TPipeReaderThread;
+    HistoryPos: Integer;
+    constructor Create(AOwner: TComponent; APageControl: TPageControl);
+    destructor Destroy; override;
+    function Start: Boolean;
+    procedure Stop;
+    procedure AppendText(const S: string);
+    procedure SendLine(const S: string);
+  end;
+
+
+  TMainFormInstance = class(TForm)
+    procedure FormCreate(Sender: TObject);
+    procedure FormDestroy(Sender: TObject);
+  private
+    { Private declarations }
+    FPages: TPageControl;
+    FPopup: TListBox;
+    FHistory: TStringList;
+    FCommandCache: TStringList;
+    FHistoryFile: string;
+    FNextTab: Integer;
+    FPopupNavigated: Boolean;
+    procedure BuildMenu;
+    procedure NewTabClick(Sender: TObject);
+    procedure CloseTabClick(Sender: TObject);
+    procedure ExitClick(Sender: TObject);
+    procedure InputKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure InputChange(Sender: TObject);
+    procedure FormShow(Sender: TObject);
+    procedure PagesChange(Sender: TObject);
+    procedure FocusActiveInput;
+    procedure WMFocusInput(var Msg: TMessage); message WM_FOCUSINPUT;
+    procedure PopupDblClick(Sender: TObject);
+    procedure PopupKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure FormCloseQuery(Sender: TObject; var CanClose: Boolean);
+    procedure LoadHistory;
+    procedure SaveHistory;
+    procedure AddHistory(const S: string);
+    procedure BuildCommandCache;
+    procedure ShowCompletions(AInput: TEdit);
+    procedure HideCompletions;
+    procedure AcceptCompletion;
+    procedure ApplyCompletion(const Completion: string);
+    function ActiveTab: TCmdTab;
+    function CurrentToken(const S: string; Caret: Integer; out StartPos: Integer): string;
+    procedure AddPathCompletions(const Token: string; Items: TStrings);
+    procedure AddCommandCompletions(const Token: string; Items: TStrings);
+    procedure AddHistoryCompletions(const Token: string; Items: TStrings);
+  public
+    { Public declarations }
+  end;
+
+var
+  MainFormInstance: TMainFormInstance;
+
+implementation
+
+{$R *.dfm}
+
+const
+  MaxHistoryItems = 2000;
+
+procedure TInputEdit.WMGetDlgCode(var Msg: TWMGetDlgCode);
+begin
+  inherited;
+  Msg.Result := Msg.Result or DLGC_WANTTAB;
+end;
+
+function AppDataDir: string;
+var
+  Buffer: array[0..MAX_PATH] of Char;
+begin
+  Result := '';
+  if GetEnvironmentVariable('APPDATA', Buffer, SizeOf(Buffer)) > 0 then
+    Result := IncludeTrailingPathDelimiter(Buffer) + 'CMDPlus'
+  else
+    Result := ExtractFilePath(ParamStr(0));
+  ForceDirectories(Result);
+end;
+
+function OemBytesToString(const Buffer; Count: DWORD): string;
+var
+  Src: AnsiString;
+  Dst: AnsiString;
+begin
+  SetString(Src, PAnsiChar(@Buffer), Count);
+  SetLength(Dst, Length(Src));
+  if Length(Src) > 0 then
+    OemToCharBuffA(PAnsiChar(Src), PAnsiChar(Dst), Length(Src));
+  Result := string(Dst);
+end;
+
+function StringToOemBytes(const S: string): AnsiString;
+var
+  A: AnsiString;
+begin
+  A := AnsiString(S);
+  SetLength(Result, Length(A));
+  if Length(A) > 0 then
+    CharToOemBuffA(PAnsiChar(A), PAnsiChar(Result), Length(A));
+end;
+
+constructor TPipeReaderThread.Create(ATab: TCmdTab);
+begin
+  inherited Create(False);
+  FreeOnTerminate := False;
+  FTab := ATab;
+end;
+
+procedure TPipeReaderThread.DeliverText;
+begin
+  if Assigned(FTab) then
+    FTab.AppendText(FText);
+end;
+
+procedure TPipeReaderThread.Execute;
+var
+  Buffer: array[0..4095] of Byte;
+  ReadBytes: DWORD;
+begin
+  while not Terminated do
+  begin
+    ReadBytes := 0;
+    if not ReadFile(FTab.StdOutRead, Buffer, SizeOf(Buffer), ReadBytes, nil) then
+      Break;
+    if ReadBytes = 0 then
+      Break;
+    FText := OemBytesToString(Buffer, ReadBytes);
+    Synchronize(DeliverText);
+  end;
+end;
+
+constructor TCmdTab.Create(AOwner: TComponent; APageControl: TPageControl);
+begin
+  inherited Create;
+  FillChar(ProcessInfo, SizeOf(ProcessInfo), 0);
+  StdInWrite := 0;
+  StdOutRead := 0;
+  HistoryPos := -1;
+
+  Page := TTabSheet.Create(AOwner);
+  Page.PageControl := APageControl;
+  Page.Caption := 'cmd';
+  Page.Tag := NativeInt(Self);
+
+  Output := TMemo.Create(Page);
+  Output.Parent := Page;
+  Output.Align := alClient;
+  Output.ScrollBars := ssBoth;
+  Output.WordWrap := False;
+  Output.ReadOnly := True;
+  Output.TabStop := False; // never let Tab strand keyboard focus on the output
+  Output.Font.Name := 'Consolas';
+  Output.Font.Size := 10;
+  Output.Color := clBlack;
+  Output.Font.Color := clSilver;
+
+  Input := TInputEdit.Create(Page); // TInputEdit so Tab reaches InputKeyDown
+  Input.Parent := Page;
+  Input.Align := alBottom;
+  Input.Font.Name := 'Consolas';
+  Input.Font.Size := 10;
+end;
+
+destructor TCmdTab.Destroy;
+begin
+  Stop;
+  FreeAndNil(Page);
+  inherited Destroy;
+end;
+
+function TCmdTab.Start: Boolean;
+var
+  Sec: TSecurityAttributes;
+  Startup: TStartupInfo;
+  StdInRead: THandle;
+  StdOutWrite: THandle;
+  CmdLine: string;
+begin
+  Result := False;
+  StdInRead := 0;
+  StdOutWrite := 0;
+  FillChar(Sec, SizeOf(Sec), 0);
+  Sec.nLength := SizeOf(Sec);
+  Sec.bInheritHandle := True;
+
+  if not CreatePipe(StdInRead, StdInWrite, @Sec, 0) then
+    Exit;
+  if not CreatePipe(StdOutRead, StdOutWrite, @Sec, 0) then
+  begin
+    CloseHandle(StdInRead);
+    CloseHandle(StdInWrite);
+    StdInWrite := 0;
+    Exit;
+  end;
+
+  SetHandleInformation(StdInWrite, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(StdOutRead, HANDLE_FLAG_INHERIT, 0);
+
+  FillChar(Startup, SizeOf(Startup), 0);
+  Startup.cb := SizeOf(Startup);
+  Startup.dwFlags := STARTF_USESTDHANDLES or STARTF_USESHOWWINDOW;
+  Startup.wShowWindow := SW_HIDE;
+  Startup.hStdInput := StdInRead;
+  Startup.hStdOutput := StdOutWrite;
+  Startup.hStdError := StdOutWrite;
+
+  CmdLine := GetEnvironmentVariable('COMSPEC');
+  if CmdLine = '' then
+    CmdLine := 'cmd.exe';
+  CmdLine := '"' + CmdLine + '" /Q /K';
+
+  Result := CreateProcess(nil, PChar(CmdLine), nil, nil, True,
+    CREATE_NO_WINDOW, nil, nil, Startup, ProcessInfo);
+
+  CloseHandle(StdInRead);
+  CloseHandle(StdOutWrite);
+
+  if Result then
+  begin
+    Reader := TPipeReaderThread.Create(Self);
+    AppendText('CMDPlus shell started.' + sLineBreak);
+  end
+  else
+    AppendText('Unable to start cmd.exe. Error ' + IntToStr(GetLastError) + sLineBreak);
+end;
+
+procedure TCmdTab.Stop;
+begin
+  if ProcessInfo.hProcess <> 0 then
+  begin
+    TerminateProcess(ProcessInfo.hProcess, 0);
+    WaitForSingleObject(ProcessInfo.hProcess, 2000);
+    CloseHandle(ProcessInfo.hThread);
+    CloseHandle(ProcessInfo.hProcess);
+    FillChar(ProcessInfo, SizeOf(ProcessInfo), 0);
+  end;
+
+  if StdInWrite <> 0 then
+  begin
+    CloseHandle(StdInWrite);
+    StdInWrite := 0;
+  end;
+
+  if Assigned(Reader) then
+  begin
+    Reader.Terminate;
+    if StdOutRead <> 0 then
+      CloseHandle(StdOutRead);
+    StdOutRead := 0;
+    Reader.WaitFor;
+    FreeAndNil(Reader);
+  end;
+
+end;
+
+procedure TCmdTab.AppendText(const S: string);
+begin
+  Output.SelStart := Length(Output.Text);
+  Output.SelText := S;
+  Output.Perform(EM_SCROLLCARET, 0, 0);
+end;
+
+procedure TCmdTab.SendLine(const S: string);
+var
+  Bytes: AnsiString;
+  Written: DWORD;
+begin
+  if StdInWrite = 0 then
+    Exit;
+  Bytes := StringToOemBytes(S + #13#10);
+  Written := 0;
+  WriteFile(StdInWrite, Pointer(Bytes)^, Length(Bytes), Written, nil);
+end;
+
+
+procedure TMainFormInstance.AcceptCompletion;
+begin
+  if FPopup.Visible and (FPopup.ItemIndex >= 0) then
+    ApplyCompletion(FPopup.Items[FPopup.ItemIndex]);
+end;
+
+function TMainFormInstance.ActiveTab: TCmdTab;
+begin
+  Result := nil;
+  if Assigned(FPages) and Assigned(FPages.ActivePage) then
+    Result := TCmdTab(FPages.ActivePage.Tag);
+end;
+
+procedure TMainFormInstance.FocusActiveInput;
+var
+  Tab: TCmdTab;
+begin
+  // Guard on the real Win32 visibility of the edit's window, not just VCL's
+  // CanFocus: during OnShow the form's Visible property is already True (so
+  // CanFocus passes) but the window does not yet have WS_VISIBLE, and SetFocus
+  // would raise EInvalidOperation 'Cannot focus a disabled or invisible window'.
+  // IsWindowVisible reflects the actual WS_VISIBLE of the control and all its
+  // parents, so this never raises and is a safe no-op before the form is shown.
+  Tab := ActiveTab;
+  if Assigned(Tab) and Assigned(Tab.Input) and Tab.Input.HandleAllocated and
+     IsWindowVisible(Tab.Input.Handle) and Tab.Input.CanFocus then
+    Tab.Input.SetFocus;
+end;
+
+procedure TMainFormInstance.FormShow(Sender: TObject);
+begin
+  // The window is not yet WS_VISIBLE inside OnShow (ShowWindow runs afterwards),
+  // so focusing here would raise. Post the focus request instead: it is handled
+  // once the message loop resumes, by which point the window is truly visible.
+  PostMessage(Handle, WM_FOCUSINPUT, 0, 0);
+end;
+
+procedure TMainFormInstance.WMFocusInput(var Msg: TMessage);
+begin
+  FocusActiveInput;
+end;
+
+procedure TMainFormInstance.PagesChange(Sender: TObject);
+begin
+  // Keep focus in the input edit when the user switches tabs (otherwise focus
+  // falls to the new page's read-only Output memo).
+  FocusActiveInput;
+end;
+
+procedure TMainFormInstance.AddCommandCompletions(const Token: string; Items: TStrings);
+var
+  I: Integer;
+begin
+  if Pos('\', Token) > 0 then
+    Exit;
+  for I := 0 to FCommandCache.Count - 1 do
+    if SameText(Copy(FCommandCache[I], 1, Length(Token)), Token) then
+      Items.Add(FCommandCache[I]);
+end;
+
+procedure TMainFormInstance.AddHistory(const S: string);
+begin
+  if (FHistory.Count = 0) or (FHistory[FHistory.Count - 1] <> S) then
+    FHistory.Add(S);
+  while FHistory.Count > MaxHistoryItems do
+    FHistory.Delete(0);
+
+end;
+
+procedure TMainFormInstance.AddHistoryCompletions(const Token: string; Items: TStrings);
+var
+  I: Integer;
+begin
+  for I := FHistory.Count - 1 downto 0 do
+    if SameText(Copy(FHistory[I], 1, Length(Token)), Token) then
+    begin
+      Items.Add(FHistory[I]);
+      if Items.Count > 25 then
+        Break;
+    end;
+end;
+
+procedure TMainFormInstance.AddPathCompletions(const Token: string; Items: TStrings);
+var
+  Search: TSearchRec;
+  Dir: string;
+  Mask: string;
+  Prefix: string;
+  Candidate: string;
+begin
+  Dir := ExtractFilePath(Token);
+  Prefix := ExtractFileName(Token);
+  if Dir = '' then
+    Dir := '.\';
+  Mask := IncludeTrailingPathDelimiter(Dir) + Prefix + '*';
+  if FindFirst(Mask, faAnyFile, Search) = 0 then
+  try
+    repeat
+      if (Search.Name <> '.') and (Search.Name <> '..') then
+      begin
+        Candidate := ExtractFilePath(Token) + Search.Name;
+        if (Search.Attr and faDirectory) <> 0 then
+          Candidate := IncludeTrailingPathDelimiter(Candidate);
+        Items.Add(Candidate);
+      end;
+    until FindNext(Search) <> 0;
+  finally
+    FindClose(Search);
+  end;
+end;
+
+procedure TMainFormInstance.ApplyCompletion(const Completion: string);
+var
+  Tab: TCmdTab;
+  TokenStart: Integer;
+  Token: string;
+  Prefix: string;
+  Suffix: string;
+begin
+  Tab := ActiveTab;
+  if not Assigned(Tab) then
+    Exit;
+  Token := CurrentToken(Tab.Input.Text, Tab.Input.SelStart + 1, TokenStart);
+  Prefix := Copy(Tab.Input.Text, 1, TokenStart - 1);
+  Suffix := Copy(Tab.Input.Text, Tab.Input.SelStart + 1, MaxInt);
+  Tab.Input.Text := Prefix + Completion + Suffix;
+  Tab.Input.SelStart := Length(Prefix + Completion);
+  HideCompletions;
+  Tab.Input.SetFocus;
+end;
+
+procedure TMainFormInstance.BuildCommandCache;
+var
+  Paths: TStringList;
+  Exts: TStringList;
+  I, J: Integer;
+  Search: TSearchRec;
+  Dir: string;
+begin
+  FCommandCache.Clear;
+  Paths := TStringList.Create;
+  Exts := TStringList.Create;
+  try
+    ExtractStrings([';'], [], PChar(GetEnvironmentVariable('PATH')), Paths);
+    ExtractStrings([';'], [], PChar(GetEnvironmentVariable('PATHEXT')), Exts);
+    if Exts.Count = 0 then
+    begin
+      Exts.Add('.COM');
+      Exts.Add('.EXE');
+      Exts.Add('.BAT');
+      Exts.Add('.CMD');
+    end;
+
+    for I := 0 to Paths.Count - 1 do
+    begin
+      Dir := ExcludeTrailingPathDelimiter(StringReplace(Paths[I], '"', '', [rfReplaceAll]));
+      if DirectoryExists(Dir) then
+        for J := 0 to Exts.Count - 1 do
+          if FindFirst(IncludeTrailingPathDelimiter(Dir) + '*' + Exts[J], faAnyFile, Search) = 0 then
+          try
+            repeat
+              FCommandCache.Add(ChangeFileExt(Search.Name, ''));
+            until FindNext(Search) <> 0;
+          finally
+            FindClose(Search);
+          end;
+    end;
+  finally
+    Paths.Free;
+    Exts.Free;
+  end;
+end;
+
+procedure TMainFormInstance.BuildMenu;
+var
+  Main: TMainMenu;
+  TabMenu: TMenuItem;
+  Item: TMenuItem;
+begin
+  // A real menu also wires the Ctrl+T / Ctrl+W shortcuts advertised in the
+  // README. Menu shortcuts are dispatched by TApplication.IsShortCut at the
+  // message-loop level, so closing a tab (which frees the focused edit) from
+  // here is safe - unlike a KeyPreview handler that runs inside the edit's own
+  // key dispatch.
+  Main := TMainMenu.Create(Self);
+  Menu := Main;
+
+  TabMenu := TMenuItem.Create(Main);
+  TabMenu.Caption := '&Tab';
+  Main.Items.Add(TabMenu);
+
+  Item := TMenuItem.Create(TabMenu);
+  Item.Caption := '&New Tab';
+  Item.ShortCut := ShortCut(Ord('T'), [ssCtrl]);
+  Item.OnClick := NewTabClick;
+  TabMenu.Add(Item);
+
+  Item := TMenuItem.Create(TabMenu);
+  Item.Caption := '&Close Tab';
+  Item.ShortCut := ShortCut(Ord('W'), [ssCtrl]);
+  Item.OnClick := CloseTabClick;
+  TabMenu.Add(Item);
+
+  Item := TMenuItem.Create(TabMenu);
+  Item.Caption := '-';
+  TabMenu.Add(Item);
+
+  Item := TMenuItem.Create(TabMenu);
+  Item.Caption := 'E&xit';
+  Item.OnClick := ExitClick;
+  TabMenu.Add(Item);
+end;
+
+procedure TMainFormInstance.CloseTabClick(Sender: TObject);
+var
+  Tab: TCmdTab;
+begin
+  Tab := ActiveTab;
+  if not Assigned(Tab) then
+    Exit;
+  HideCompletions;
+  Tab.Free;
+  if FPages.PageCount = 0 then
+    NewTabClick(Self)
+  else
+    FocusActiveInput;
+end;
+
+function TMainFormInstance.CurrentToken(const S: string; Caret: Integer;
+  out StartPos: Integer): string;
+var
+  I: Integer;
+begin
+  if Caret < 1 then
+    Caret := Length(S) + 1;
+  I := Caret - 1;
+  while (I > 0) and not CharInSet(S[I], [' ', #9, '|', '&', '<', '>']) do
+    Dec(I);
+  StartPos := I + 1;
+  Result := Copy(S, StartPos, Caret - StartPos);
+end;
+
+procedure TMainFormInstance.ExitClick(Sender: TObject);
+begin
+  Close;
+end;
+
+procedure TMainFormInstance.FormCloseQuery(Sender: TObject; var CanClose: Boolean);
+begin
+  SaveHistory;
+  CanClose := True;
+end;
+
+procedure TMainFormInstance.FormCreate(Sender: TObject);
+begin
+  Caption := 'CMDPlus';
+  Width := 900;
+  Height := 560;
+  Position := poScreenCenter;
+  OnCloseQuery := FormCloseQuery;
+  OnShow := FormShow;
+
+  FHistory := TStringList.Create;
+  FCommandCache := TStringList.Create;
+  FCommandCache.Sorted := True;
+  FCommandCache.Duplicates := dupIgnore;
+  FHistoryFile := IncludeTrailingPathDelimiter(AppDataDir) + 'history.txt';
+
+  BuildMenu;
+
+  FPages := TPageControl.Create(Self);
+  FPages.Parent := Self;
+  FPages.Align := alClient;
+  FPages.OnChange := PagesChange;
+
+  FPopup := TListBox.Create(Self);
+  FPopup.Parent := Self;
+  FPopup.Visible := False;
+  FPopup.TabStop := False; // popup is mouse/edit-driven; never a Tab target
+  FPopup.IntegralHeight := True;
+  FPopup.OnDblClick := PopupDblClick;
+  FPopup.OnKeyDown := PopupKeyDown;
+
+  LoadHistory;
+  BuildCommandCache;
+  NewTabClick(Self);
+
+end;
+
+procedure TMainFormInstance.FormDestroy(Sender: TObject);
+begin
+  SaveHistory;
+  FHistory.Free;
+  FCommandCache.Free;
+
+end;
+
+procedure TMainFormInstance.HideCompletions;
+begin
+  FPopup.Visible := False;
+  FPopupNavigated := False;
+end;
+
+procedure TMainFormInstance.InputChange(Sender: TObject);
+begin
+  if (Sender is TEdit) and (TEdit(Sender).Focused) then
+    ShowCompletions(TEdit(Sender));
+end;
+
+procedure TMainFormInstance.InputKeyDown(Sender: TObject; var Key: Word;
+  Shift: TShiftState);
+var
+  Tab: TCmdTab;
+begin
+  Tab := ActiveTab;
+  if not Assigned(Tab) then
+    Exit;
+
+  if FPopup.Visible then
+  begin
+    case Key of
+      VK_UP:
+        begin
+          if FPopup.ItemIndex > 0 then
+          begin
+            FPopup.ItemIndex := FPopup.ItemIndex - 1;
+            FPopupNavigated := True;
+          end;
+          Key := 0;
+          Exit;
+        end;
+      VK_DOWN:
+        begin
+          if FPopup.ItemIndex < FPopup.Items.Count - 1 then
+          begin
+            FPopup.ItemIndex := FPopup.ItemIndex + 1;
+            FPopupNavigated := True;
+          end;
+          Key := 0;
+          Exit;
+        end;
+      VK_PRIOR:
+        begin
+          if FPopup.ItemIndex > 0 then
+          begin
+            FPopup.ItemIndex := Max(0, FPopup.ItemIndex - 5);
+            FPopupNavigated := True;
+          end;
+          Key := 0;
+          Exit;
+        end;
+      VK_NEXT:
+        begin
+          if FPopup.ItemIndex < FPopup.Items.Count - 1 then
+          begin
+            FPopup.ItemIndex := Min(FPopup.Items.Count - 1, FPopup.ItemIndex + 5);
+            FPopupNavigated := True;
+          end;
+          Key := 0;
+          Exit;
+        end;
+      VK_TAB:
+        begin
+          AcceptCompletion;
+          Key := 0;
+          Exit;
+        end;
+      VK_ESCAPE:
+        begin
+          HideCompletions;
+          Key := 0;
+          Exit;
+        end;
+      VK_RETURN:
+        begin
+          // Only let Enter accept a completion when the user has actively moved
+          // through the list. After plain typing, Enter falls through and runs
+          // the command, so it is never silently swallowed by the popup.
+          if FPopupNavigated then
+          begin
+            AcceptCompletion;
+            Key := 0;
+            Exit;
+          end;
+          HideCompletions;
+        end;
+    end;
+  end;
+
+  case Key of
+    VK_RETURN:
+      begin
+        if Trim(Tab.Input.Text) <> '' then
+        begin
+          AddHistory(Tab.Input.Text);
+          Tab.HistoryPos := FHistory.Count;
+        end;
+        // Echo the submitted command so it is visible above its output: cmd
+        // emits the prompt to the redirected pipe but never echoes piped input.
+        // Skip the echo for a bare Enter so we don't add a stray blank line
+        // (cmd still emits a fresh prompt for the empty line we send).
+        if Tab.Input.Text <> '' then
+          Tab.AppendText(Tab.Input.Text + sLineBreak);
+        Tab.SendLine(Tab.Input.Text);
+        Tab.Input.Text := '';
+        HideCompletions;
+        Key := 0;
+      end;
+    VK_UP:
+      begin
+        if FHistory.Count > 0 then
+        begin
+          if Tab.HistoryPos < 0 then
+            Tab.HistoryPos := FHistory.Count;
+          if Tab.HistoryPos > 0 then
+            Dec(Tab.HistoryPos);
+          Tab.Input.Text := FHistory[Tab.HistoryPos];
+          Tab.Input.SelStart := Length(Tab.Input.Text);
+        end;
+        Key := 0;
+      end;
+    VK_DOWN:
+      begin
+        if FHistory.Count > 0 then
+        begin
+          if Tab.HistoryPos < FHistory.Count - 1 then
+          begin
+            Inc(Tab.HistoryPos);
+            Tab.Input.Text := FHistory[Tab.HistoryPos];
+          end
+          else
+          begin
+            Tab.HistoryPos := FHistory.Count;
+            Tab.Input.Text := '';
+          end;
+          Tab.Input.SelStart := Length(Tab.Input.Text);
+        end;
+        Key := 0;
+      end;
+    VK_TAB:
+      begin
+        ShowCompletions(TEdit(Sender));
+        if FPopup.Items.Count = 1 then
+          AcceptCompletion;
+        Key := 0;
+      end;
+  end;
+end;
+
+procedure TMainFormInstance.LoadHistory;
+begin
+  if FileExists(FHistoryFile) then
+    FHistory.LoadFromFile(FHistoryFile);
+end;
+
+procedure TMainFormInstance.NewTabClick(Sender: TObject);
+var
+  Tab: TCmdTab;
+begin
+  Inc(FNextTab);
+  Tab := TCmdTab.Create(Self, FPages);
+  Tab.Page.Caption := 'cmd ' + IntToStr(FNextTab);
+  Tab.Input.OnKeyDown := InputKeyDown;
+  Tab.Input.OnChange := InputChange;
+  Tab.Start;
+  FPages.ActivePage := Tab.Page;
+  FocusActiveInput;
+end;
+
+procedure TMainFormInstance.PopupDblClick(Sender: TObject);
+begin
+  AcceptCompletion;
+end;
+
+procedure TMainFormInstance.PopupKeyDown(Sender: TObject; var Key: Word;
+  Shift: TShiftState);
+begin
+  case Key of
+    VK_UP, VK_DOWN, VK_PRIOR, VK_NEXT:
+      FPopupNavigated := True;
+    VK_RETURN, VK_TAB:
+      begin
+        AcceptCompletion;
+        Key := 0;
+      end;
+    VK_ESCAPE:
+      begin
+        HideCompletions;
+        FocusActiveInput;
+        Key := 0;
+      end;
+  end;
+end;
+
+procedure TMainFormInstance.SaveHistory;
+begin
+  while FHistory.Count > MaxHistoryItems do
+    FHistory.Delete(0);
+  FHistory.SaveToFile(FHistoryFile);
+end;
+
+procedure TMainFormInstance.ShowCompletions(AInput: TEdit);
+var
+  Items: TStringList;
+  TokenStart: Integer;
+  Token: string;
+  P: TPoint;
+begin
+  Token := CurrentToken(AInput.Text, AInput.SelStart + 1, TokenStart);
+  if Token = '' then
+  begin
+    HideCompletions;
+    Exit;
+  end;
+
+  Items := TStringList.Create;
+  try
+    Items.Sorted := True;
+    Items.Duplicates := dupIgnore;
+    AddHistoryCompletions(Token, Items);
+    AddCommandCompletions(Token, Items);
+    AddPathCompletions(Token, Items);
+
+    FPopup.Items.Assign(Items);
+    if FPopup.Items.Count = 0 then
+    begin
+      HideCompletions;
+      Exit;
+    end;
+
+    FPopup.ItemIndex := 0;
+    FPopupNavigated := False;
+    P := AInput.ClientToScreen(Point(0, -120));
+    P := ScreenToClient(P);
+    FPopup.SetBounds(P.X, P.Y, Max(AInput.Width div 2, 280), 120);
+    FPopup.Visible := True;
+    FPopup.BringToFront;
+  finally
+    Items.Free;
+  end;
+end;
+
+end.
