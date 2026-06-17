@@ -130,8 +130,31 @@ Or with MSBuild after running `rsvars.bat`:
 msbuild CMDPlus.dproj /t:Build /p:Config=Debug /p:Platform=Win32
 ```
 
-The app uses only VCL and Win32 console APIs. For a true Windows XP binary,
-build with a Delphi/RAD Studio toolchain and RTL that still targets XP.
+The app uses only VCL and Win32 console APIs — no ConPTY and nothing else that
+is XP-incompatible at the source level.
+
+### Compiler / toolchain compatibility
+
+Source compatibility isn't enough on its own: the binary's Windows XP support
+depends on the **Delphi/RAD Studio version** you build with, because the RTL and
+startup code linked in must themselves still target XP. Embarcadero dropped
+Windows XP as a supported deployment target in later releases, so a newer
+compiler produces an executable that won't run correctly on XP even though the
+*code* is unchanged.
+
+Practical guidance, from testing:
+
+- **Delphi 10.2 Tokyo — known good.** This is the reference toolchain; the
+  resulting binary builds and runs correctly on a real Windows XP VM.
+- **Delphi 13.1 — breaks XP support.** It compiles fine, but the produced
+  executable no longer works on XP (the RTL pulls in APIs XP doesn't provide).
+- The exact version where XP support is lost sits somewhere between these two;
+  if you need an XP-capable build, use a **10.x-era** toolchain. Delphi 10.x is
+  also roughly the *oldest* that can compile the source as written, so the
+  workable window is fairly narrow.
+
+If you only care about Windows 10/11, any current Delphi will build and run it
+fine — the constraint above applies solely to genuine XP compatibility.
 
 ## Notes
 
