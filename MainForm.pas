@@ -86,6 +86,8 @@ type
     function TabsRight: Integer;
     function PlusRight: Integer;
     procedure ComputeWantSize;
+    procedure RestoreWindowState;
+    procedure FormCloseH(Sender: TObject; var Action: TCloseAction);
     procedure Poll(Sender: TObject);
     function SendChar(C: Char): Boolean;
     procedure SendCharPaced(C: Char);
@@ -441,6 +443,47 @@ begin
     ini.WriteBool('Appearance', 'HighlightCmd', AHighlight);
     ini.WriteBool('Appearance', 'RecallHistory', ARecall);
     ini.UpdateFile;
+  finally
+    ini.Free;
+  end;
+end;
+
+// Window geometry persistence ([Window] section of the same settings.ini).
+// Kept separate from SettingsLoad/SettingsSave so the appearance call sites are
+// untouched. We always store the RESTORED (normal) bounds plus a Maximized
+// flag, so a window saved while maximized un-maximizes to a sane size.
+procedure WindowStateSave(ALeft, ATop, AWidth, AHeight: Integer; AMaximized: Boolean);
+var
+  ini: TIniFile;
+begin
+  ini := TIniFile.Create(AppDataDir + 'settings.ini');
+  try
+    ini.WriteInteger('Window', 'Left', ALeft);
+    ini.WriteInteger('Window', 'Top', ATop);
+    ini.WriteInteger('Window', 'Width', AWidth);
+    ini.WriteInteger('Window', 'Height', AHeight);
+    ini.WriteBool('Window', 'Maximized', AMaximized);
+    ini.UpdateFile;
+  finally
+    ini.Free;
+  end;
+end;
+
+// Returns False when no [Window] section exists yet (first run) so the caller
+// can fall back to the default size.
+function WindowStateLoad(out ALeft, ATop, AWidth, AHeight: Integer;
+  out AMaximized: Boolean): Boolean;
+var
+  ini: TIniFile;
+begin
+  ini := TIniFile.Create(AppDataDir + 'settings.ini');
+  try
+    Result := ini.SectionExists('Window');
+    ALeft := ini.ReadInteger('Window', 'Left', 0);
+    ATop := ini.ReadInteger('Window', 'Top', 0);
+    AWidth := ini.ReadInteger('Window', 'Width', 0);
+    AHeight := ini.ReadInteger('Window', 'Height', 0);
+    AMaximized := ini.ReadBool('Window', 'Maximized', False);
   finally
     ini.Free;
   end;
@@ -1003,6 +1046,65 @@ begin
   Result := TabsRight + 6 + 24;
 end;
 
+procedure TMainFormInstance.RestoreWindowState;
+var
+  L, T, W, H, minW, minH: Integer;
+  maxed: Boolean;
+  wa: TRect;
+begin
+  if not WindowStateLoad(L, T, W, H, maxed) then
+  begin
+    // First run / no saved geometry: keep the historical centered default size
+    // (FWantCols/FWantRows are 100x30 at this point).
+    Position := poScreenCenter;
+    ClientWidth := FWantCols * FCellW + 2 * FPad + SCRW;
+    ClientHeight := FWantRows * FCellH + 2 * FPad + BAR_H;
+    Exit;
+  end;
+
+  // Clamp to a sane minimum so a corrupt or zero saved size can't make the
+  // window unusable (mirrors the Constraints.Min* set in ApplyFontMetrics).
+  minW := MIN_COLS * FCellW + 2 * FPad + SCRW;
+  minH := MIN_ROWS * FCellH + 2 * FPad + BAR_H;
+  if W < minW then W := minW;
+  if H < minH then H := minH;
+
+  // Pull a window saved off-screen (or on a now-absent monitor) back into the
+  // visible work area. Single-work-area clamp; multi-monitor exactness is out
+  // of scope.
+  wa := Screen.WorkAreaRect;
+  if W > wa.Right - wa.Left then W := wa.Right - wa.Left;
+  if H > wa.Bottom - wa.Top then H := wa.Bottom - wa.Top;
+  if L + W > wa.Right then L := wa.Right - W;
+  if T + H > wa.Bottom then T := wa.Bottom - H;
+  if L < wa.Left then L := wa.Left;
+  if T < wa.Top then T := wa.Top;
+
+  Position := poDesigned;   // honor the explicit bounds below, not poScreenCenter
+  SetBounds(L, T, W, H);    // the RESTORED (normal) bounds
+  if maxed then
+    WindowState := wsMaximized; // WMGetMinMaxInfo clamps the maximized extent
+end;
+
+procedure TMainFormInstance.FormCloseH(Sender: TObject; var Action: TCloseAction);
+var
+  wp: TWindowPlacement;
+  nr: TRect;
+  maxed: Boolean;
+begin
+  // Persist the normal (restored) bounds + maximized flag. GetWindowPlacement's
+  // rcNormalPosition is the restored rectangle even when the window is currently
+  // maximized, so un-maximizing next launch returns to the right size.
+  maxed := WindowState = wsMaximized;
+  FillChar(wp, SizeOf(wp), 0);
+  wp.length := SizeOf(wp);
+  if HandleAllocated and GetWindowPlacement(Handle, wp) then
+    nr := wp.rcNormalPosition
+  else
+    nr := BoundsRect;
+  WindowStateSave(nr.Left, nr.Top, nr.Right - nr.Left, nr.Bottom - nr.Top, maxed);
+end;
+
 procedure TMainFormInstance.FormCreate(Sender: TObject);
 begin
   Caption := 'CMDPlus';
@@ -1019,6 +1121,7 @@ begin
   OnMouseDown := MouseDownH;
   OnMouseMove := MouseMoveH;
   OnMouseUp := MouseUpH;
+  OnClose := FormCloseH;
   SettingsLoad(FFontName, FFontSize, FSchemeIdx, FHighlightCmd, FRecallHist);
   if (FFontName = '') or (Screen.Fonts.IndexOf(FFontName) < 0) then
     FFontName := PickFont; // fall back if the saved font isn't installed here
@@ -1040,8 +1143,11 @@ begin
   FRows := FWantRows;
   SetLength(FCells, FCols * FRows);
   SetLength(FPrev, FCols * FRows);
-  ClientWidth := FWantCols * FCellW + 2 * FPad + SCRW;
-  ClientHeight := FWantRows * FCellH + 2 * FPad + BAR_H;
+  // Restore the saved window bounds/maximized state (or apply the 100x30 default
+  // if settings.ini has no [Window] section). Must run BEFORE ComputeWantSize so
+  // the grid matches the restored client area, and BEFORE NewTab so the first
+  // helper's cmd spawns at the right size (no resize round-trip).
+  RestoreWindowState;
   ComputeWantSize;
   OnResize := FormResized; // wire AFTER initial sizing so it can't corrupt FWantRows
 

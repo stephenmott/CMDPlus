@@ -52,6 +52,41 @@ uses
 
 function GetConsoleWindow: HWND; stdcall; external 'kernel32.dll' name 'GetConsoleWindow';
 
+// Raise the system timer resolution so the hide-watcher thread below can poll
+// at ~1 ms (the default Sleep granularity on XP is ~15 ms). Balanced by
+// timeEndPeriod when the thread exits.
+function timeBeginPeriod(uPeriod: UINT): UINT; stdcall; external 'winmm.dll' name 'timeBeginPeriod';
+function timeEndPeriod(uPeriod: UINT): UINT; stdcall; external 'winmm.dll' name 'timeEndPeriod';
+
+var
+  // The helper's console window, watched by a dedicated thread that keeps it
+  // hidden at ~1 ms latency. A full-screen app (notably ZTreeWin) re-shows this
+  // normally-hidden window on every redraw while an error prompt is up; the
+  // 20 ms mirror-loop re-hide left a visible ~20 ms flash each cycle, so this
+  // tight watcher hides it before it can perceptibly paint.
+  GHideWnd: HWND = 0;
+  GHideQuit: Integer = 0;
+
+function HideWatcherProc(p: Pointer): DWORD; stdcall;
+begin
+  timeBeginPeriod(1);
+  while GHideQuit = 0 do
+  begin
+    if (GHideWnd <> 0) and IsWindowVisible(GHideWnd) then
+    begin
+      // Shove it back off-screen (in case the app repositioned it on show),
+      // then hide it. Off-screen makes even a frame we lose the race on
+      // invisible; the layered alpha-0 style set at startup is a further guard.
+      SetWindowPos(GHideWnd, 0, -32000, -32000, 0, 0,
+        SWP_NOSIZE or SWP_NOZORDER or SWP_NOACTIVATE);
+      ShowWindow(GHideWnd, SW_HIDE);
+    end;
+    Sleep(1);
+  end;
+  timeEndPeriod(1);
+  Result := 0;
+end;
+
 // Diagnostics go to cmdplus_xp.log only when opted in, so a normal release run
 // leaves no log behind. Enable by EITHER dropping a file named `cmdplus_debug`
 // next to the exe, OR setting the CMDPLUS_DEBUG env var before launching
@@ -242,7 +277,11 @@ var
   CmdLine: string;
   lastResizeGen, mirrorLog, nb, k: Integer;
   mode: DWORD;
+  hwndCon: HWND;
+  hideThread: THandle;
+  hideTID: DWORD;
 begin
+  hideThread := 0;
   mirrorLog := 0;
   DbgXP('helper: start shm=' + ParamStr(2));
   mapH := OpenFileMapping(FILE_MAP_ALL_ACCESS, False, PChar(ParamStr(2)));
@@ -261,7 +300,32 @@ begin
   guiH := OpenProcess(SYNCHRONIZE, False, StrToIntDef(ParamStr(3), 0));
 
   DbgXP(Format('helper: AllocConsole=%d wnd=%d', [Ord(AllocConsole), Int64(GetConsoleWindow)]));
-  ShowWindow(GetConsoleWindow, SW_HIDE);
+  hwndCon := GetConsoleWindow;
+  if hwndCon <> 0 then
+  begin
+    ShowWindow(hwndCon, SW_HIDE);
+    // Drop the console window's Close (X) item. A full-screen app such as
+    // ZTreeWin can momentarily re-show this normally-hidden window when it
+    // prompts on an error; if the user then closed it, Windows would destroy
+    // the console and terminate cmd AND this helper, collapsing the tab (and
+    // the whole app, if it was the last tab). We own this console
+    // (AllocConsole), so removing SC_CLOSE here is allowed and reliable.
+    DeleteMenu(GetSystemMenu(hwndCon, False), SC_CLOSE, MF_BYCOMMAND);
+    // Make the window invisible two ways so a full-screen app (ZTreeWin)
+    // re-showing it on an error prompt produces NO visible flash:
+    //  (a) layered + alpha 0 -> fully transparent even while "shown";
+    //  (b) parked far off-screen -> the shown frame lands where it can't be seen.
+    // We mirror the screen BUFFER via CONOUT$, so neither affects rendering or
+    // input. The hide-watcher thread re-asserts these at ~1 ms as a backstop.
+    SetWindowLong(hwndCon, GWL_EXSTYLE,
+      GetWindowLong(hwndCon, GWL_EXSTYLE) or WS_EX_LAYERED);
+    SetLayeredWindowAttributes(hwndCon, 0, 0, LWA_ALPHA);
+    SetWindowPos(hwndCon, 0, -32000, -32000, 0, 0,
+      SWP_NOSIZE or SWP_NOZORDER or SWP_NOACTIVATE);
+    GHideWnd := hwndCon;
+    GHideQuit := 0;
+    hideThread := CreateThread(nil, 0, @HideWatcherProc, nil, 0, hideTID);
+  end;
   hOut := CreateFile('CONOUT$', GENERIC_READ or GENERIC_WRITE,
     FILE_SHARE_READ or FILE_SHARE_WRITE, nil, OPEN_EXISTING, 0, 0);
   hIn := CreateFile('CONIN$', GENERIC_READ or GENERIC_WRITE,
@@ -309,6 +373,14 @@ begin
     else
       shm.RawInput := 0;
     MirrorBuffer(shm, hOut);
+    // Re-assert the hidden state every frame: a full-screen app (notably
+    // ZTreeWin on an error prompt) can un-hide our console window. Mirroring
+    // reads the screen buffer via CONOUT$ regardless of window visibility, so
+    // keeping the window hidden never affects rendering or input. The
+    // IsWindowVisible guard means we only call ShowWindow on the rare frame
+    // where it actually came back, hiding it again within one ~20 ms tick.
+    if (hwndCon <> 0) and IsWindowVisible(hwndCon) then
+      ShowWindow(hwndCon, SW_HIDE);
     if mirrorLog < 6 then
     begin
       Inc(mirrorLog);
@@ -320,6 +392,14 @@ begin
         [mirrorLog, shm.Cols, shm.Rows, shm.Gen, nb, shm.RawInput]));
     end;
     Sleep(20);
+  end;
+
+  // Stop the hide-watcher thread before teardown.
+  GHideQuit := 1;
+  if hideThread <> 0 then
+  begin
+    WaitForSingleObject(hideThread, 300);
+    CloseHandle(hideThread);
   end;
 
   if cmdPI.hProcess <> 0 then

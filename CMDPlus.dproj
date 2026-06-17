@@ -3,7 +3,7 @@
         <ProjectGuid>{169E2FCB-9E93-48E3-A68F-BA294DBB11EE}</ProjectGuid>
         <MainSource>CMDPlus.dpr</MainSource>
         <Base>True</Base>
-        <Config Condition="'$(Config)'==''">Debug</Config>
+        <Config Condition="'$(Config)'==''">Release</Config>
         <TargetedPlatforms>1153</TargetedPlatforms>
         <AppType>Application</AppType>
         <FrameworkType>VCL</FrameworkType>
@@ -106,6 +106,7 @@
         <DelphiCompile Include="$(MainSource)">
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
+        <DCCReference Include="ConHost.pas"/>
         <DCCReference Include="MainForm.pas">
             <Form>MainFormInstance</Form>
         </DCCReference>
