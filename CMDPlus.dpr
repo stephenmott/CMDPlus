@@ -7,6 +7,8 @@ uses
   ConHost in 'ConHost.pas',
   MainForm in 'MainForm.pas' {MainFormInstance};
 
+{$R *.res}
+
 begin
   // Re-launched once per tab as the console-host helper for that tab.
   if (ParamCount >= 1) and SameText(ParamStr(1), '--conhost') then
